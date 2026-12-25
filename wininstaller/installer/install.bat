@@ -104,10 +104,20 @@ echo No XML files found in %repo%\definitions\Desktop\ARM64\Internal\. & goto fa
 :xmlFound
 echo XML file found at %xmlFile%.
 
-if exist "%repo%\Cert\pipa_test_cert.cer" (
-    echo Trusting pipa test-signing certificate in WinPE...
-    certutil -addstore -f Root "%repo%\Cert\pipa_test_cert.cer" >nul 2>&1
-    certutil -addstore -f TrustedPublisher "%repo%\Cert\pipa_test_cert.cer" >nul 2>&1
+if /I "%SECURE_BOOT%"=="TRUE" (
+    if exist "%repo%\Cert\PipaSB-Root.cer" (
+        echo Trusting PipaSB Secure Boot root certificate in WinPE...
+        certutil -addstore -f Root "%repo%\Cert\PipaSB-Root.cer" >nul 2>&1
+        certutil -addstore -f CA "%repo%\Cert\PipaSB-CA.cer" >nul 2>&1
+        certutil -addstore -f CA "%repo%\Cert\PipaSB-PCA.cer" >nul 2>&1
+        certutil -addstore -f TrustedPublisher "%repo%\Cert\PipaSB-KMCI.cer" >nul 2>&1
+    )
+) else (
+    if exist "%repo%\Cert\pipa_test_cert.cer" (
+        echo Trusting pipa test-signing certificate in WinPE...
+        certutil -addstore -f Root "%repo%\Cert\pipa_test_cert.cer" >nul 2>&1
+        certutil -addstore -f TrustedPublisher "%repo%\Cert\pipa_test_cert.cer" >nul 2>&1
+    )
 )
 
 set "DU_BIN=%repo%\tools\DriverUpdater\%PROCESSOR_ARCHITECTURE%\DriverUpdater.exe"
@@ -121,31 +131,41 @@ echo Running DriverUpdater...
 "%DU_BIN%" -r "%repo%\." -d "%xmlFile%" -p %~d0
 if errorlevel 1 (
     echo Warning: DriverUpdater returned errorlevel !errorlevel!.
-    echo Continuing with DISM /ForceUnsigned for custom pipa OEM drivers...
+    echo Continuing with DISM for custom pipa OEM drivers...
 )
 
 if exist "%repo%\components\Devices\Pipa" (
-    echo Applying custom pipa OEM drivers with DISM /ForceUnsigned...
-    dism /English /Image:%~d0\ /Add-Driver /Driver:"%repo%\components\Devices\Pipa" /Recurse /ForceUnsigned || (
-        echo Failed to install custom pipa OEM drivers.
-        goto fail
+    if /I "%SECURE_BOOT%"=="TRUE" (
+        echo Applying signed custom pipa OEM drivers with DISM...
+        dism /English /Image:%~d0\ /Add-Driver /Driver:"%repo%\components\Devices\Pipa" /Recurse || (
+            echo Failed to install signed custom pipa OEM drivers.
+            goto fail
+        )
+    ) else (
+        echo Applying custom pipa OEM drivers with DISM /ForceUnsigned...
+        dism /English /Image:%~d0\ /Add-Driver /Driver:"%repo%\components\Devices\Pipa" /Recurse /ForceUnsigned || (
+            echo Failed to install custom pipa OEM drivers.
+            goto fail
+        )
     )
 )
 
 echo(
 echo ============================================================
-echo       Applying offline registry tweaks and test cert...
+echo       Applying offline registry tweaks and certificates...
 echo ============================================================
 echo(
 
-if exist "%repo%\Cert\pipa_test_cert_ca.reg" (
+set "CA_REG=%repo%\Cert\pipa_test_cert_ca.reg"
+if /I "%SECURE_BOOT%"=="TRUE" if exist "%repo%\Cert\PipaSB_RootCA.reg" set "CA_REG=%repo%\Cert\PipaSB_RootCA.reg"
+if exist "%CA_REG%" (
     reg unload HKLM\OFFSW >nul 2>&1
     reg load HKLM\OFFSW "%~d0\Windows\System32\config\SOFTWARE" >nul 2>&1
     if not errorlevel 1 (
-        reg import "%repo%\Cert\pipa_test_cert_ca.reg"
+        reg import "%CA_REG%"
         reg unload HKLM\OFFSW
     ) else (
-        echo Warning: Could not load offline SOFTWARE hive. Run Cert\install_cert.cmd inside Windows.
+        echo Warning: Could not load offline SOFTWARE hive.
     )
 )
 
@@ -154,14 +174,19 @@ reg load HKLM\OFFSYS "%~d0\Windows\System32\config\SYSTEM" >nul 2>&1
 if not errorlevel 1 (
     reg add HKLM\OFFSYS\ControlSet001\Control\USB /v OsDefaultRoleSwitchMode /t REG_DWORD /d 1 /f >nul 2>&1
     reg add HKLM\OFFSYS\ControlSet001\Control\BitLocker /v PreventDeviceEncryption /t REG_DWORD /d 1 /f >nul 2>&1
+    if /I "%SECURE_BOOT%"=="TRUE" (
+        echo Enabling Custom Kernel Signers (SSDE) CI policy keys...
+        reg add HKLM\OFFSYS\ControlSet001\Control\CI\Policy /v WhqlSettings /t REG_DWORD /d 1 /f >nul 2>&1
+        reg add HKLM\OFFSYS\ControlSet001\Control\CI\Protected /v Licensed /t REG_DWORD /d 1 /f >nul 2>&1
+    )
     reg unload HKLM\OFFSYS
 ) else (
-    echo Warning: Could not load offline SYSTEM hive for USB/BitLocker settings.
+    echo Warning: Could not load offline SYSTEM hive for USB/BitLocker/CI settings.
 )
 
 echo(
 echo ============================================================
-echo   Installation completed! Flashing UEFI (Secure Boot OFF)
+echo   Installation completed! Flashing UEFI (Secure Boot=%SECURE_BOOT%)
 echo ============================================================
 echo(
 if not exist "%~dp0uefi.img" echo Failed to find uefi.img. & goto fail
@@ -184,7 +209,14 @@ exit /b 1
 
 :addbootentry
 bcdboot %~1\Windows /s S: /f UEFI || exit /b 1
-if /I not "%SECURE_BOOT%"=="TRUE" (
+if /I "%SECURE_BOOT%"=="TRUE" (
+    echo Configuring BCD with Secure Boot ON (custom PipaSB SiPolicy.p7b + SSDE)...
+    if exist "%~dp0SiPolicy.p7b" (
+        copy /Y "%~dp0SiPolicy.p7b" "S:\EFI\Microsoft\Boot\SiPolicy.p7b" >nul || exit /b 1
+    )
+    bcdedit /store S:\EFI\Microsoft\BOOT\BCD /set {default} recoveryenabled no >nul 2>&1
+    bcdedit /store S:\EFI\Microsoft\BOOT\BCD /set {default} bootstatuspolicy IgnoreAllFailures >nul 2>&1
+) else (
     echo Configuring BCD with Secure Boot OFF (testsigning + nointegritychecks)...
     bcdedit /store S:\EFI\Microsoft\BOOT\BCD /set {default} testsigning on || exit /b 1
     bcdedit /store S:\EFI\Microsoft\BOOT\BCD /set {default} nointegritychecks on || exit /b 1

@@ -1,0 +1,367 @@
+name: Build Pipa WinInstaller ZIP (Custom Secure Boot ON)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'wininstaller/secureboot/**'
+      - '.github/workflows/build-wininstaller-sb.yml'
+  workflow_dispatch:
+    inputs:
+      driver_tag:
+        description: Optional windows_oem_xiaomi_pipa release tag (empty = latest)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  sign-and-policy:
+    name: Generate Custom PipaSB Keys, SiPolicy.p7b & Re-Sign Drivers
+    runs-on: windows-latest
+    timeout-minutes: 30
+    outputs:
+      driver_tag: ${{ steps.fetch-drivers.outputs.driver_tag }}
+      driver_name: ${{ steps.fetch-drivers.outputs.driver_name }}
+      key_mode: ${{ steps.keys.outputs.key_mode }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Fetch latest driver pack and Mu-Silicium SecureBoot-Keys.inc
+        id: fetch-drivers
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRIVER_TAG_INPUT: ${{ inputs.driver_tag }}
+        run: |
+          if ($env:DRIVER_TAG_INPUT) {
+            $rel = gh api "repos/SILENT-KERNEL404/windows_oem_xiaomi_pipa/releases/tags/$($env:DRIVER_TAG_INPUT)" | ConvertFrom-Json
+          } else {
+            $rel = gh api "repos/SILENT-KERNEL404/windows_oem_xiaomi_pipa/releases/latest" | ConvertFrom-Json
+          }
+          $asset = $rel.assets | Where-Object { $_.name -like "*-Desktop.7z" } | Select-Object -First 1
+          $shaAsset = $rel.assets | Where-Object { $_.name -like "*-Desktop.7z.sha256" } | Select-Object -First 1
+          if (-not $asset) { throw "Could not find Desktop.7z asset" }
+
+          "driver_tag=$($rel.tag_name)" >> $env:GITHUB_OUTPUT
+          "driver_name=$($asset.name)" >> $env:GITHUB_OUTPUT
+
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "driver.7z"
+          if ($shaAsset) {
+            Invoke-WebRequest -Uri $shaAsset.browser_download_url -OutFile "driver.7z.sha256"
+            $expected = ((Get-Content "driver.7z.sha256" -Raw).Trim() -split '\s+')[0].ToLower()
+            $actual = (Get-FileHash "driver.7z" -Algorithm SHA256).Hash.ToLower()
+            if ($expected -ne $actual) { throw "SHA-256 mismatch on driver.7z" }
+          }
+
+          New-Item -ItemType Directory -Force -Path "driver-stage" | Out-Null
+          7z x "driver.7z" -odriver-stage -y | Out-Null
+          Remove-Item "driver.7z" -Force
+
+          # Fetch Mu-Silicium SecureBoot-Keys.inc so Microsoft KEK/db/dbx entries are preserved verbatim
+          $incJson = gh api "repos/SILENT-KERNEL404/Mu-Silicium/contents/Silicon/Silicium/SiliciumPkg/SecureBoot-Keys.inc" | ConvertFrom-Json
+          $incBytes = [Convert]::FromBase64String(($incJson.content -replace '\s', ''))
+          [IO.File]::WriteAllBytes((Join-Path $PWD "Mu-SecureBoot-Keys.inc"), $incBytes)
+
+      - name: Generate or restore PipaSB PKI (private keys never leave this runner)
+        id: keys
+        shell: bash
+        env:
+          PIPA_SB_KEYS_B64: ${{ secrets.PIPA_SB_KEYS_B64 }}
+          PIPA_SB_PFX_PASS: ${{ secrets.PIPA_SB_PFX_PASS }}
+        run: |
+          set -euo pipefail
+          OPENSSL_BIN="/c/Program Files/Git/usr/bin/openssl.exe"
+          if [ ! -x "$OPENSSL_BIN" ]; then OPENSSL_BIN="openssl"; fi
+
+          if [ -n "${PIPA_SB_PFX_PASS:-}" ]; then
+            PFX_PASS="$PIPA_SB_PFX_PASS"
+          else
+            PFX_PASS="$("$OPENSSL_BIN" rand -hex 24)"
+          fi
+          echo "::add-mask::$PFX_PASS"
+          echo "PFX_PASS=$PFX_PASS" >> "$GITHUB_ENV"
+
+          if [ -n "${PIPA_SB_KEYS_B64:-}" ]; then
+            echo "Restoring persistent PipaSB keys from secret PIPA_SB_KEYS_B64..."
+            mkdir -p sb-keys
+            printf '%s' "$PIPA_SB_KEYS_B64" | base64 -d | tar -xz -C sb-keys
+            echo "key_mode=persistent-secret" >> "$GITHUB_OUTPUT"
+            PATCH_ONLY=1 OPENSSL_BIN="$OPENSSL_BIN" bash wininstaller/secureboot/generate_keys.sh sb-keys "$PFX_PASS" "Mu-SecureBoot-Keys.inc"
+          else
+            echo "Generating ephemeral per-release PipaSB keyset..."
+            OPENSSL_BIN="$OPENSSL_BIN" bash wininstaller/secureboot/generate_keys.sh sb-keys "$PFX_PASS" "Mu-SecureBoot-Keys.inc"
+            echo "key_mode=per-release-ephemeral" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build signed SiPolicy.p7b and re-sign all driver catalogs + custom Pipa/SSDE binaries
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "sb-public-out" | Out-Null
+          ./wininstaller/secureboot/build_sipolicy_and_sign.ps1 `
+            -CertsDir "sb-keys" `
+            -DriversDir "driver-stage" `
+            -PfxPass $env:PFX_PASS `
+            -OutDir "sb-public-out"
+
+          # Copy patched SecureBoot-Keys.inc + public thumbprints (NO private keys)
+          Copy-Item "sb-keys/public/SecureBoot-Keys.inc" "sb-public-out/SecureBoot-Keys.inc" -Force
+          Copy-Item "sb-keys/public/cert_thumbprints.txt" "sb-public-out/cert_thumbprints.txt" -Force
+
+          # Pack signed Driver tree (public certs only)
+          $keep = @()
+          foreach ($d in @("components", "definitions", "tools", "apps", "Cert")) {
+            $p = Join-Path "driver-stage" $d
+            if (Test-Path $p) { $keep += $p }
+          }
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue "driver-stage/tools/DriverUpdater/X86", "driver-stage/tools/DriverUpdater/AMD64"
+          Push-Location driver-stage
+          7z a -t7z -mx=5 "..\signed-drivers.7z" components definitions tools apps Cert | Out-Null
+          Pop-Location
+
+          # Wipe private keys immediately before uploading public artifacts
+          Remove-Item -Recurse -Force "sb-keys/private"
+
+      - name: Upload public UEFI Secure Boot inputs (NO private keys)
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipa-sb-uefi-inputs
+          path: |
+            sb-public-out/SecureBoot-Keys.inc
+            sb-public-out/SiPolicy.p7b
+            sb-public-out/SiPolicy.xml
+            sb-public-out/cert_thumbprints.txt
+          if-no-files-found: error
+
+      - name: Upload KMCI-signed driver pack
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipa-sb-signed-drivers
+          path: signed-drivers.7z
+          if-no-files-found: error
+
+  build-uefi-sb:
+    name: Build pipa UEFI (pipa_k, Custom Secure Boot ON)
+    needs: [sign-and-policy]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Download public Secure Boot inputs
+        uses: actions/download-artifact@v4
+        with:
+          name: pipa-sb-uefi-inputs
+          path: sb-inputs
+
+      - name: Clone Mu-Silicium and woa-pipa-v2
+        run: |
+          git clone --depth=1 https://github.com/SILENT-KERNEL404/Mu-Silicium.git Mu-Silicium
+          git -C Mu-Silicium submodule update --init --recursive --depth=1 || git -C Mu-Silicium submodule update --init --recursive
+          git clone --depth=1 https://github.com/nishant713/woa-pipa-v2.git woa-pipa-v2
+
+      - name: Embed custom PipaSB SecureBoot-Keys.inc, SiPolicy.p7b & pipa_k ACPI
+        working-directory: Mu-Silicium
+        run: |
+          cp ../sb-inputs/SecureBoot-Keys.inc Silicon/Silicium/SiliciumPkg/SecureBoot-Keys.inc
+          cp ../sb-inputs/SiPolicy.p7b Silicon/Silicium/SiliciumPkg/Include/Resources/SecureBoot/SiPolicy.p7b
+
+          # Verify SiPolicy.p7b is valid DER CMS signed by PipaSB-KEK
+          openssl cms -cmsout -print -inform DER -in Silicon/Silicium/SiliciumPkg/Include/Resources/SecureBoot/SiPolicy.p7b | grep -q "1.3.6.1.4.1.311.79.1"
+          openssl pkcs7 -inform DER -print_certs -noout -in Silicon/Silicium/SiliciumPkg/Include/Resources/SecureBoot/SiPolicy.p7b | grep -q "PipaSB KEK Secure Boot"
+
+          mkdir -p Silicium-ACPI/Platforms/Xiaomi/pipa_k
+          python3 ../woa-pipa-v2/acpi/make_pipa_k.py \
+            Silicium-ACPI/Platforms/Xiaomi/pipa/DSDT.aml \
+            Silicium-ACPI/Platforms/Xiaomi/pipa_k/DSDT.aml \
+            --ufs-rails --ufs-dep-scm --pkg-fix --qpep-crs \
+            --pipa-qup --pipa-i2c15 --pipa-bklt --pipa-spi4 \
+            --pipa-bt --pipa-wpwr --pipa-bt-own
+          cp ../woa-pipa-v2/acpi/pipa_k/AcpiTables.inf Silicium-ACPI/Platforms/Xiaomi/pipa_k/
+          sed -i 's|pipa/AcpiTables.inf|pipa_k/AcpiTables.inf|g' Platforms/Xiaomi/pipaPkg/pipa.fdf
+          sed -i 's|pipa/AcpiTables.inf|pipa_k/AcpiTables.inf|g' Platforms/Xiaomi/pipaPkg/pipa.dsc
+          grep -n "pipa_k/AcpiTables.inf" Platforms/Xiaomi/pipaPkg/pipa.fdf Platforms/Xiaomi/pipaPkg/pipa.dsc
+
+      - name: Install build dependencies and build UEFI (ENABLE_SECUREBOOT=1)
+        working-directory: Mu-Silicium
+        run: |
+          sudo apt-get update
+          bash ./setup_env.sh -p apt
+          # -s enables ENABLE_SECUREBOOT=1 with our custom PipaSB PK/KEK + SiPolicy.p7b
+          python3 build_uefi.py -d pipa -r RELEASE -s
+          ls -lh Mu-pipa.img
+          sha256sum Mu-pipa.img
+
+      - name: Upload Secure-Boot-ON UEFI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipa-uefi-sb
+          path: Mu-Silicium/Mu-pipa.img
+          if-no-files-found: error
+
+  build-wininstaller-sb:
+    name: Assemble and Publish Secure-Boot WinInstaller ZIP
+    needs: [sign-and-policy, build-uefi-sb]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install packaging tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y p7zip-full jq curl
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: sb-artifacts
+
+      - name: Assemble PIPA_WinInstaller_SB ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          DRIVER_TAG: ${{ needs.sign-and-policy.outputs.driver_tag }}
+          DRIVER_NAME: ${{ needs.sign-and-policy.outputs.driver_name }}
+          KEY_MODE: ${{ needs.sign-and-policy.outputs.key_mode }}
+        run: |
+          set -euo pipefail
+          BUILD_DATE=$(date -u '+%d-%b-%Y')
+          ZIP_NAME="PIPA_WinInstaller_SB_${BUILD_DATE}.zip"
+          echo "BUILD_DATE=$BUILD_DATE" >> "$GITHUB_ENV"
+          echo "ZIP_NAME=$ZIP_NAME" >> "$GITHUB_ENV"
+
+          rm -rf pkg nabu-ref
+          mkdir -p pkg/installer/Driver pkg/META-INF/com/bin pkg/META-INF/com/google/android pkg/ToolBox
+
+          # 1. UEFI image (pipa_k, ENABLE_SECUREBOOT=1, custom PipaSB PK/KEK + SiPolicy.p7b)
+          cp sb-artifacts/pipa-uefi-sb/Mu-pipa.img pkg/installer/uefi.img
+          cp sb-artifacts/pipa-sb-uefi-inputs/SiPolicy.p7b pkg/installer/SiPolicy.p7b
+          test -s pkg/installer/uefi.img
+          test -s pkg/installer/SiPolicy.p7b
+
+          # 2. ARM64 WinPE image (same WinPE23H2.img used by Nabu WinInstaller)
+          curl -fSL "https://github.com/WOAFlasher/WinInstaller/releases/download/WinPE/WinPE23H2.img" -o pkg/installer/pe.img
+          test "$(stat -c%s pkg/installer/pe.img)" -gt 300000000
+
+          # 3. Extract KMCI-re-signed driver pack
+          7z x sb-artifacts/pipa-sb-signed-drivers/signed-drivers.7z -opkg/installer/Driver -y >/dev/null
+          test -f pkg/installer/Driver/tools/DriverUpdater/ARM64/DriverUpdater.exe
+          test -f pkg/installer/Driver/definitions/Desktop/ARM64/Internal/pipa.xml
+          test -f pkg/installer/Driver/Cert/PipaSB_RootCA.reg
+
+          # 4. Recovery static ARM64 binaries & sta.exe from Nabu WinInstaller
+          git clone --depth=1 https://github.com/Kumar-Jy/Windows-in-NABU-Without-PC.git nabu-ref
+          cp nabu-ref/installer/sta.exe pkg/installer/sta.exe
+          for b in 7za gdisk ntfsfix wimlib-imagex; do
+            cp "nabu-ref/META-INF/com/bin/$b" "pkg/META-INF/com/bin/$b"
+            test -s "pkg/META-INF/com/bin/$b"
+          done
+          chmod 0755 pkg/META-INF/com/bin/*
+
+          # 5. PipaWOAHelper.apk from this repository's suite releases
+          APK_URL=$(gh api "repos/${REPO}/releases" | jq -r '[.[] | .assets[] | select(.name == "PipaWOAHelper.apk") | .browser_download_url][0]')
+          test -n "$APK_URL" && [ "$APK_URL" != "null" ]
+          curl -fSL "$APK_URL" -o pkg/woahelper.apk
+          test -s pkg/woahelper.apk
+
+          # 6. Copy WinInstaller scripts, ToolBox README, and public SiPolicy audit files
+          cp wininstaller/installer/install.bat pkg/installer/install.bat
+          cp wininstaller/META-INF/com/google/android/update-binary pkg/META-INF/com/google/android/update-binary
+          cp wininstaller/META-INF/com/google/android/updater-script pkg/META-INF/com/google/android/updater-script
+          chmod 0755 pkg/META-INF/com/google/android/update-binary pkg/META-INF/com/google/android/updater-script
+          cp -r wininstaller/ToolBox/* pkg/ToolBox/
+          cp sb-artifacts/pipa-sb-uefi-inputs/SiPolicy.xml pkg/ToolBox/SiPolicy.xml
+          cp sb-artifacts/pipa-sb-uefi-inputs/cert_thumbprints.txt pkg/ToolBox/cert_thumbprints.txt
+
+          bash -n pkg/META-INF/com/google/android/update-binary
+          bash -n pkg/META-INF/com/google/android/updater-script
+
+          # 7. Generate wininstaller.conf (SECURE_BOOT="TRUE")
+          cat <<EOF > pkg/wininstaller.conf
+          # ================================ Configurations ================================
+          DEVICE_CODE="pipa"
+          WIN_MIN_SIZE=30
+          ESP_MIN_SIZE=346
+          REQUIRED_BATTERY=50
+          WIN_PART_NAME="WINPIPA"
+          ESP_PART_NAME="ESPPIPA"
+          SECURE_BOOT="TRUE"
+          WINDOWS_EDITIONS=(
+            "Windows 11 Pro"
+            "Windows 11 IoT Enterprise LTSC 2024"
+            "Windows 11 Enterprise LTSC 2024"
+            "Windows 11 Enterprise"
+            "Windows 11 Home"
+            "Windows 10 Pro"
+            "Windows 10 Home"
+          )
+          DEVICE_NAME="Xiaomi Pad 6"
+          WI_VERSION="PIPA_WinInstaller_SB_R1"
+          BUILD_DATE="$BUILD_DATE"
+          DRIVER_PACK="$DRIVER_TAG"
+          MAINTAINER="SILENT-KERNEL404, nishant713, Project-Silicium, Project-Aloha, WOA-Project"
+          # ============================== Configurations End ==============================
+          EOF
+
+          # 8. Generate and self-verify installer/sha256sum
+          (
+            cd pkg/installer
+            find . -type f ! -name sha256sum -print0 | sort -z | xargs -0 sha256sum > sha256sum
+            sha256sum -c sha256sum >/dev/null
+          )
+
+          rm -rf nabu-ref sb-artifacts
+
+          # 9. Pack final ZIP and verify integrity
+          (
+            cd pkg
+            7z a -tzip -mx=5 "../${ZIP_NAME}" installer ToolBox META-INF wininstaller.conf woahelper.apk >/dev/null
+          )
+          7z t "$ZIP_NAME" | tail -n 10
+          sha256sum "$ZIP_NAME" > "${ZIP_NAME}.sha256"
+          ls -lh "$ZIP_NAME" "${ZIP_NAME}.sha256"
+
+      - name: Publish Pipa-WinInstaller-SB Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          DRIVER_TAG: ${{ needs.sign-and-policy.outputs.driver_tag }}
+          DRIVER_NAME: ${{ needs.sign-and-policy.outputs.driver_name }}
+          KEY_MODE: ${{ needs.sign-and-policy.outputs.key_mode }}
+        run: |
+          set -euo pipefail
+          NOTES="Full Nabu-style recovery-flashable Windows 11 ARM64 installer ZIP for **Xiaomi Pad 6 (\`pipa\`)** with **custom-key Secure Boot ON** (PK/KEK + \`SiPolicy.p7b\` + \`SSDE\`), matching Nabu's Custom Kernel Signers (CKS) architecture.
+
+          ### Included Components
+          - **\`installer/uefi.img\`** — \`SILENT-KERNEL404/Mu-Silicium\` UEFI with \`pipa_k\` Kona-ID ACPI (**\`ENABLE_SECUREBOOT=1\`**, custom \`PipaSB\` PK & KEK + Microsoft KEK/db/dbx kept intact + embedded \`SiPolicy.p7b\`)
+          - **\`installer/SiPolicy.p7b\`** — Windows Code Integrity policy signed by \`PipaSB KEK Secure Boot\` (also copied to \`S:\\EFI\\Microsoft\\Boot\\SiPolicy.p7b\`)
+          - **\`installer/pe.img\`** — ARM64 WinPE (\`WinPE23H2.img\`, 345 MB)
+          - **\`installer/Driver/\`** — \`${DRIVER_NAME}\` (\`${DRIVER_TAG}\`) with **all 77 catalogs (\`.cat\`)** and custom \`Pipa\`/\`SSDE\` \`.sys\`/\`.dll\` binaries re-signed with \`PipaSB KMCI Codesigning\` (key mode: \`${KEY_MODE}\`)
+          - **\`installer/install.bat\`** — Automated WinPE installer (\`SECURE_BOOT=TRUE\`, **no** \`testsigning\`/\`nointegritychecks\`, installs \`SiPolicy.p7b\`, \`PipaSB_RootCA.reg\`, and \`SSDE\` CI policy registry keys \`WhqlSettings=1\` / \`Licensed=1\`)
+          - **\`META-INF/com/bin/\`**, **\`installer/sta.exe\`**, **\`woahelper.apk\`**, **\`ToolBox/SiPolicy.xml\`**, **\`ToolBox/cert_thumbprints.txt\`**
+
+          > [!IMPORTANT]
+          > - **Does NOT enable Riot Vanguard / Valorant** (Vanguard requires x86-64 kernel driver support + retail TPM 2.0 attestation + Microsoft-only chain).
+          > - **Key security:** Private PK/KEK/KMCI keys were never uploaded as artifacts or committed to Git. To reuse your own persistent keyset across future builds, add GitHub Actions secrets \`PIPA_SB_KEYS_B64\` and \`PIPA_SB_PFX_PASS\`.
+          > - For the simpler **Secure Boot OFF** build, see release tag [\`Pipa-WinInstaller\`](https://github.com/${REPO}/releases/tag/Pipa-WinInstaller).
+          > - Proprietary device firmware blobs (\`nt36532_*.bin\`, \`htbtfw20.tlv\`/\`htnv20.bin\`, \`adsp.*\`, \`aw88230_2113_pipa.bin\`, \`bd_pipa255.elf\`, \`slpi.*\`) are not redistributed."
+
+          if gh release view Pipa-WinInstaller-SB -R "$REPO" >/dev/null 2>&1; then
+            OLD_ASSETS=$(gh release view Pipa-WinInstaller-SB -R "$REPO" --json assets -q '.assets[].name')
+            for a in $OLD_ASSETS; do
+              gh release delete-asset Pipa-WinInstaller-SB "$a" -R "$REPO" --yes || true
+            done
+            gh release upload Pipa-WinInstaller-SB "$ZIP_NAME" "${ZIP_NAME}.sha256" -R "$REPO" --clobber
+            gh release edit Pipa-WinInstaller-SB -R "$REPO" \
+              --title "PIPA WinInstaller Full - Custom Secure Boot ON (${BUILD_DATE})" \
+              --notes "$NOTES"
+          else
+            gh release create Pipa-WinInstaller-SB "$ZIP_NAME" "${ZIP_NAME}.sha256" \
+              -R "$REPO" \
+              --title "PIPA WinInstaller Full - Custom Secure Boot ON (${BUILD_DATE})" \
+              --notes "$NOTES"
+          fi

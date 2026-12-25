@@ -1,0 +1,19 @@
+# Rename this file to pipa_woa.conf and place it either next to Pipa-WinInstaller.zip
+# or at /sdcard/PipaWOA/pipa_woa.conf before flashing in TWRP/OrangeFox.
+
+# Supported actions:
+#   backup       - Back up boot, dtbo, vendor_boot, persist, fsc, fsg (DEFAULT, safe)
+#   status       - Print /dev/block/sda partition table
+#   mount_msc    - Expose /dev/block/sda over USB Mass Storage for PC flashing
+#   partition    - Resize GPT and create esp (1GB FAT32 ESPPIPA) + win (NTFS WINPIPA)
+#   install_uefi - Back up boot and flash uefi_img to active boot slot
+#   copy_fw      - Copy fw_dir/* into WINPIPA/Windows/System32/drivers/
+action=backup
+
+# Only used for action=partition (WIPES Android userdata!)
+android_gb=64
+confirm_wipe_userdata=NO
+
+# Paths for install_uefi and copy_fw
+uefi_img=/sdcard/PipaWOA/UEFI/Mu-pipa.img
+fw_dir=/sdcard/PipaWOA/fw

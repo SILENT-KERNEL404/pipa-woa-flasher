@@ -1,0 +1,107 @@
+name: Build and Release Pipa WOA Flasher Suite
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Optional release tag (leave empty to auto-generate)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  pack-scripts:
+    name: Build PC Flasher, Recovery ZIP & Web Flasher
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install zip & check JS/shell syntax
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y zip
+          node --check web-flasher/app.js
+          sh -n recovery-zip/META-INF/com/google/android/update-binary
+
+      - name: Build archives
+        run: |
+          mkdir -p dist
+          (cd pc-flasher && zip -r9 ../dist/PipaWoaFlasher-PC.zip .)
+          bash recovery-zip/build_zip.sh "$PWD/dist/Pipa-WinInstaller.zip"
+          (cd web-flasher && zip -r9 ../dist/pipa-web-flasher.zip .)
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pipa-flasher-packages
+          path: dist/*.zip
+          if-no-files-found: error
+
+  build-android:
+    name: Build Android WOA Helper APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Build PipaWOAHelper APK
+        working-directory: android-app
+        run: |
+          gradle assembleRelease --no-daemon --stacktrace
+          mkdir -p ../dist-apk
+          cp app/build/outputs/apk/release/app-release.apk ../dist-apk/PipaWOAHelper.apk
+          ls -lh ../dist-apk/
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pipa-woa-helper-apk
+          path: dist-apk/PipaWOAHelper.apk
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [pack-scripts, build-android]
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          path: artifacts
+
+      - name: Publish Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          TAG="${INPUT_TAG:-v$(date -u +%y%m.%d)-r${GITHUB_RUN_NUMBER}}"
+          mkdir -p release-files
+          cp artifacts/pipa-flasher-packages/*.zip release-files/
+          cp artifacts/pipa-woa-helper-apk/PipaWOAHelper.apk release-files/
+          (cd release-files && sha256sum * > SHA256SUMS.txt)
+
+          gh release create "$TAG" release-files/* \
+            -R "$REPO" \
+            --title "Pipa WOA Flasher Suite (${TAG})" \
+            --notes "All-in-one Windows on ARM flasher suite for **Xiaomi Pad 6 (\`pipa\`)**:
+          - **\`PipaWoaFlasher-PC.zip\`** — Windows PC WinForms GUI & CLI deployer
+          - **\`Pipa-WinInstaller.zip\`** — TWRP / OrangeFox recovery-flashable ZIP
+          - **\`PipaWOAHelper.apk\`** — Android rooted dualboot helper app (debug-signed)
+          - **\`pipa-web-flasher.zip\`** — WebUSB Fastboot flasher (also hosted via GitHub Pages)
+          - **\`SHA256SUMS.txt\`** — SHA-256 verification checksums"

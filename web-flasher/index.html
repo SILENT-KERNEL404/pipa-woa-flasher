@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Pipa WOA WebUSB Flasher — Xiaomi Pad 6</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="container">
+    <header class="hero">
+      <div>
+        <div class="badge">Xiaomi Pad 6 · pipa · SM8250-AC</div>
+        <h1>Pipa WOA WebUSB Flasher</h1>
+        <p class="subtitle">Boot recovery/UEFI images or flash boot slots directly from Chrome / Edge over WebUSB — no platform-tools needed.</p>
+      </div>
+      <div class="status-pill" id="connPill">
+        <span class="dot" id="connDot"></span>
+        <span id="connText">Disconnected</span>
+      </div>
+    </header>
+
+    <div id="warnBanner" class="banner warn hidden"></div>
+
+    <section class="grid">
+      <div class="card">
+        <h2>1. Connect Device</h2>
+        <p class="muted">Power off your Xiaomi Pad 6, hold <strong>Volume Down + Power</strong> to enter Fastboot, then connect via USB.</p>
+        <div class="btn-row">
+          <button id="btnConnect" class="btn primary">Connect Fastboot (WebUSB)</button>
+          <button id="btnRefresh" class="btn" disabled>Refresh Info</button>
+        </div>
+        <div class="info-grid" id="deviceInfo">
+          <div><span class="k">Product</span><span class="v" id="valProduct">—</span></div>
+          <div><span class="k">Bootloader</span><span class="v" id="valUnlocked">—</span></div>
+          <div><span class="k">Active Slot</span><span class="v" id="valSlot">—</span></div>
+          <div><span class="k">Battery</span><span class="v" id="valBattery">—</span></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>2. Boot or Flash Image</h2>
+        <label class="file-drop" for="imgInput">
+          <input type="file" id="imgInput" accept=".img" />
+          <span id="fileLabel">Choose <code>Mu-pipa.img</code> or <code>recovery.img</code></span>
+        </label>
+
+        <div class="slot-row">
+          <label for="slotSelect">Target Slot (for Flash only):</label>
+          <select id="slotSelect">
+            <option value="a">boot_a</option>
+            <option value="b">boot_b</option>
+          </select>
+        </div>
+
+        <div class="btn-row">
+          <button id="btnBoot" class="btn success" disabled>Temp Boot (Safe)</button>
+          <button id="btnFlash" class="btn danger" disabled>Flash Boot Slot</button>
+        </div>
+
+        <div class="progress-wrap hidden" id="progWrap">
+          <div class="progress-bar" id="progBar"></div>
+          <span id="progText">0%</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>3. Fastboot Controls</h2>
+        <div class="btn-row wrap">
+          <button id="btnSlotA" class="btn" disabled>Set Slot A</button>
+          <button id="btnSlotB" class="btn" disabled>Set Slot B</button>
+          <button id="btnRebootBl" class="btn" disabled>Reboot Bootloader</button>
+          <button id="btnReboot" class="btn" disabled>Reboot System</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Latest Downloads &amp; Guides</h2>
+        <ul class="links" id="dlLinks">
+          <li><a href="https://github.com/SILENT-KERNEL404/windows_oem_xiaomi_pipa/releases/latest" target="_blank" rel="noopener">Full Driver Pack (loading latest...)</a></li>
+          <li><a href="https://github.com/SILENT-KERNEL404/Port-Windows-11-Xiaomi-Pad-6" target="_blank" rel="noopener">Installation Guides &amp; Status</a></li>
+          <li><a href="https://github.com/SILENT-KERNEL404/pipa-woa-flasher/releases/latest" target="_blank" rel="noopener">PC Flasher / Recovery ZIP / Android APK</a></li>
+        </ul>
+      </div>
+    </section>
+
+    <section class="card log-card">
+      <div class="log-head">
+        <h2>Console Log</h2>
+        <button id="btnClearLog" class="btn small">Clear</button>
+      </div>
+      <pre id="logOut"></pre>
+    </section>
+  </div>
+
+  <div id="flashModal" class="modal hidden">
+    <div class="modal-box">
+      <h3>Confirm Permanent Flash</h3>
+      <p id="flashModalMsg"></p>
+      <input type="text" id="flashConfirmInput" placeholder="Type FLASH to confirm" autocomplete="off" />
+      <div class="btn-row">
+        <button id="btnModalCancel" class="btn">Cancel</button>
+        <button id="btnModalConfirm" class="btn danger" disabled>Flash Now</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

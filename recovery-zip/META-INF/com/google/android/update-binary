@@ -1,0 +1,208 @@
+#!/sbin/sh
+# Pipa-WinInstaller — TWRP / OrangeFox Recovery Helper for Xiaomi Pad 6 (pipa)
+# Config file (optional, placed alongside the ZIP or at /sdcard/PipaWOA/pipa_woa.conf):
+#   action=backup|partition|mount_msc|install_uefi|copy_fw|status
+#   android_gb=64                 # for action=partition (total Android userdata end in GB)
+#   confirm_wipe_userdata=NO      # must be YES for action=partition
+#   uefi_img=/sdcard/PipaWOA/UEFI/Mu-pipa.img
+#   fw_dir=/sdcard/PipaWOA/fw
+
+OUTFD="$2"
+ZIPFILE="$3"
+
+ui_print() {
+    if [ -n "$OUTFD" ] && [ -e "/proc/self/fd/$OUTFD" ]; then
+        echo "ui_print $1" >&"$OUTFD"
+        echo "ui_print" >&"$OUTFD"
+    else
+        echo "$1"
+    fi
+}
+
+abort() {
+    ui_print "ERROR: $1"
+    exit 1
+}
+
+ui_print "========================================"
+ui_print "  Pipa WOA WinInstaller (Xiaomi Pad 6)"
+ui_print "========================================"
+
+DEVICE="$(getprop ro.product.device 2>/dev/null)"
+[ -z "$DEVICE" ] && DEVICE="$(getprop ro.build.product 2>/dev/null)"
+if [ "$DEVICE" != "pipa" ]; then
+    abort "Unsupported device '$DEVICE'. This ZIP is strictly for Xiaomi Pad 6 (pipa)."
+fi
+
+SLOT="$(getprop ro.boot.slot_suffix 2>/dev/null)"
+[ -z "$SLOT" ] && SLOT="_a"
+ui_print "Device: $DEVICE | Active slot: $SLOT"
+
+# Load config next to ZIP, or /sdcard/PipaWOA/pipa_woa.conf
+ZIPDIR="$(dirname "$ZIPFILE")"
+CONF=""
+if [ -f "$ZIPDIR/pipa_woa.conf" ]; then
+    CONF="$ZIPDIR/pipa_woa.conf"
+elif [ -f "/sdcard/PipaWOA/pipa_woa.conf" ]; then
+    CONF="/sdcard/PipaWOA/pipa_woa.conf"
+fi
+
+action="status"
+android_gb=""
+confirm_wipe_userdata="NO"
+uefi_img="/sdcard/PipaWOA/UEFI/Mu-pipa.img"
+fw_dir="/sdcard/PipaWOA/fw"
+
+if [ -n "$CONF" ]; then
+    ui_print "Loaded config: $CONF"
+    # Parse simple KEY=VALUE safely without executing arbitrary code
+    while IFS='=' read -r k v; do
+        k="$(echo "$k" | tr -d ' \t\r')"
+        v="$(echo "$v" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        case "$k" in
+            action) action="$v" ;;
+            android_gb) android_gb="$v" ;;
+            confirm_wipe_userdata) confirm_wipe_userdata="$v" ;;
+            uefi_img) uefi_img="$v" ;;
+            fw_dir) fw_dir="$v" ;;
+        esac
+    done < "$CONF"
+else
+    ui_print "No pipa_woa.conf found — running safe default: action=backup"
+    action="backup"
+fi
+
+ui_print "Action: $action"
+
+BACKUP_DIR="/sdcard/PipaWOA/Backups"
+mkdir -p "$BACKUP_DIR" 2>/dev/null || true
+
+do_backup() {
+    ui_print "Backing up critical partitions to $BACKUP_DIR ..."
+    for part in "boot${SLOT}" dtbo_a dtbo_b vendor_boot_a vendor_boot_b persist fsc fsg; do
+        if [ -e "/dev/block/by-name/$part" ]; then
+            ui_print "  -> $part.img"
+            dd if="/dev/block/by-name/$part" of="$BACKUP_DIR/$part.img" bs=4194304 2>/dev/null || ui_print "  WARN: failed $part"
+        fi
+    done
+    ui_print "Backup complete."
+}
+
+do_mount_msc() {
+    ui_print "Exposing UFS LUN0 (/dev/block/sda) via USB Mass Storage..."
+    GADGET="/config/usb_gadget/g1"
+    if [ ! -d "$GADGET" ]; then
+        abort "USB configfs gadget not found at $GADGET"
+    fi
+    umount /data 2>/dev/null || true
+    umount /sdcard 2>/dev/null || true
+    mkdir -p "$GADGET/functions/mass_storage.0/lun.0"
+    echo /dev/block/sda > "$GADGET/functions/mass_storage.0/lun.0/file"
+    echo 1 > "$GADGET/functions/mass_storage.0/lun.0/removable"
+    echo 0 > "$GADGET/functions/mass_storage.0/lun.0/ro"
+    rm -f "$GADGET/configs/b.1/f"* 2>/dev/null || true
+    ln -sf "$GADGET/functions/mass_storage.0" "$GADGET/configs/b.1/f1"
+    UDC="$(ls /sys/class/udc | head -n 1)"
+    echo "" > "$GADGET/UDC"
+    sleep 1
+    echo "$UDC" > "$GADGET/UDC"
+    ui_print "Mass Storage enabled on UDC=$UDC (DO NOT format raw partitions!)"
+}
+
+do_partition() {
+    if [ "$confirm_wipe_userdata" != "YES" ]; then
+        abort "Refusing to partition: set confirm_wipe_userdata=YES in pipa_woa.conf"
+    fi
+    if [ -z "$android_gb" ]; then
+        abort "android_gb is required in pipa_woa.conf (e.g. android_gb=64)"
+    fi
+    command -v parted >/dev/null 2>&1 || abort "parted not found in recovery"
+    command -v sgdisk >/dev/null 2>&1 || abort "sgdisk not found in recovery"
+
+    umount /dev/block/by-name/userdata 2>/dev/null || true
+    umount /sdcard 2>/dev/null || true
+    umount /data 2>/dev/null || true
+
+    # Dynamically inspect userdata (NEVER hardcode nabu partition numbers!)
+    UD_LINE="$(parted -s /dev/block/sda unit GB print | awk '$NF == "userdata" {print $1, $2, $3}')"
+    [ -z "$UD_LINE" ] && abort "Could not locate userdata partition on /dev/block/sda"
+    UD_NUM="$(echo "$UD_LINE" | awk '{print $1}')"
+    UD_START="$(echo "$UD_LINE" | awk '{print $2}')"
+    LAST_NUM="$(parted -s /dev/block/sda unit GB print | awk '/^[[:space:]]*[0-9]+/ {n=$1} END {print n}')"
+    if [ "$UD_NUM" != "$LAST_NUM" ]; then
+        abort "userdata ($UD_NUM) is not the last partition ($LAST_NUM) on sda! Aborting."
+    fi
+
+    ESP_NUM=$((UD_NUM + 1))
+    WIN_NUM=$((UD_NUM + 2))
+    ESP_END=$((android_gb + 1))
+
+    ui_print "Resizing GPT table to 64 entries..."
+    sgdisk --resize-table 64 /dev/block/sda || abort "sgdisk resize-table failed"
+
+    ui_print "Recreating userdata ($UD_START -> ${android_gb}GB), esp (${android_gb}GB -> ${ESP_END}GB), win (${ESP_END}GB -> 100%)..."
+    parted -s /dev/block/sda \
+        rm "$UD_NUM" \
+        mkpart userdata ext4 "$UD_START" "${android_gb}GB" \
+        mkpart esp fat32 "${android_gb}GB" "${ESP_END}GB" \
+        mkpart win ntfs "${ESP_END}GB" 100% \
+        set "$ESP_NUM" esp on || abort "parted failed"
+
+    ui_print "Formatting ESPPIPA (/dev/block/sda$ESP_NUM) and WINPIPA (/dev/block/sda$WIN_NUM)..."
+    mkfs.fat -F32 -s1 "/dev/block/sda$ESP_NUM" -n ESPPIPA || abort "mkfs.fat failed"
+    mkfs.ntfs -f "/dev/block/sda$WIN_NUM" -L WINPIPA || abort "mkfs.ntfs failed"
+    ui_print "Partitioning complete! Reboot Android or recovery before formatting userdata."
+}
+
+do_install_uefi() {
+    [ -f "$uefi_img" ] || abort "UEFI image not found: $uefi_img"
+    if [ ! -f "$BACKUP_DIR/boot${SLOT}.img" ]; then
+        do_backup
+    fi
+    ui_print "Flashing $uefi_img to /dev/block/by-name/boot${SLOT} ..."
+    dd if="$uefi_img" of="/dev/block/by-name/boot${SLOT}" bs=4194304 || abort "dd flash failed"
+    sync
+    ui_print "UEFI flashed to boot${SLOT}."
+}
+
+do_copy_fw() {
+    [ -d "$fw_dir" ] || abort "Firmware directory not found: $fw_dir"
+    WIN_BLK="/dev/block/by-name/win"
+    [ -e "$WIN_BLK" ] || abort "WINPIPA partition (/dev/block/by-name/win) not found"
+    MNT="/tmp/winpipa_mnt"
+    mkdir -p "$MNT"
+    mount -t ntfs3 "$WIN_BLK" "$MNT" 2>/dev/null || mount.ntfs "$WIN_BLK" "$MNT" 2>/dev/null || ntfs-3g "$WIN_BLK" "$MNT" || abort "Failed to mount WINPIPA"
+    DST="$MNT/Windows/System32/drivers"
+    mkdir -p "$DST"
+    cp -rv "$fw_dir"/* "$DST"/ || abort "Firmware copy failed"
+    sync
+    umount "$MNT"
+    ui_print "Firmware copied into WINPIPA/Windows/System32/drivers."
+}
+
+case "$action" in
+    status)
+        parted -s /dev/block/sda print 2>/dev/null || true
+        ;;
+    backup)
+        do_backup
+        ;;
+    mount_msc)
+        do_mount_msc
+        ;;
+    partition)
+        do_partition
+        ;;
+    install_uefi)
+        do_install_uefi
+        ;;
+    copy_fw)
+        do_copy_fw
+        ;;
+    *)
+        abort "Unknown action '$action'"
+        ;;
+esac
+
+ui_print "Done!"
+exit 0

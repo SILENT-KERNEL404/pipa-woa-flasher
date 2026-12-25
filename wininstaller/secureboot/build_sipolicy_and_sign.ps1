@@ -21,13 +21,17 @@ if (-not $SignTool) {
 }
 Write-Host "Using signtool: $SignTool"
 
-# Import PipaSB Root / Intermediate / PCA / RootPK certs into LocalMachine\Root & CA for clean chain building during signing/verification
+# Import PipaSB Root / Intermediate / PCA / RootPK certs non-interactively into LocalMachine\Root & CA
+# (Import-Certificate into CurrentUser\Root triggers a blocking Windows modal dialog on CI runners!)
 foreach ($cerName in @("PipaSB-Root.cer", "PipaSB-RootPK.cer")) {
-    Import-Certificate -FilePath (Join-Path $PublicDir $cerName) -CertStoreLocation "Cert:\CurrentUser\Root" | Out-Null
+    & certutil.exe -addstore -f Root (Join-Path $PublicDir $cerName) | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "certutil failed adding $cerName to Root" }
 }
 foreach ($cerName in @("PipaSB-CA.cer", "PipaSB-PCA.cer")) {
-    Import-Certificate -FilePath (Join-Path $PublicDir $cerName) -CertStoreLocation "Cert:\CurrentUser\CA" | Out-Null
+    & certutil.exe -addstore -f CA (Join-Path $PublicDir $cerName) | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "certutil failed adding $cerName to CA" }
 }
+Write-Host "Imported PipaSB Root/PK/CA/PCA certs into LocalMachine stores."
 
 # 1. Create base SiPolicy.xml with Microsoft default signers + custom PipaSB signers (via ConfigCI Add-SignerRule)
 $BaseXml = Join-Path $OutDir "SiPolicy.xml"

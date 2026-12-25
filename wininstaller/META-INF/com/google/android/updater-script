@@ -1,0 +1,153 @@
+#!/sbin/bash
+#
+# Adapted for Xiaomi Pad 6 (pipa) from:
+#   Copyright (C) 2025-26 https://github.com/Kumar-jy, https://github.com/ArKT-7
+#
+# Made for Windows Installation on WOA Devices
+#
+
+# ================= Load Config =================
+source "$CONFIG_FILE"
+
+print_line =
+print_centered "Welcome to WinInstaller for $DEVICE_NAME"
+print_centered "Version: $WI_VERSION"
+print_centered "Build date: $BUILD_DATE"
+print_centered "Secure Boot: $SECURE_BOOT"
+print_centered "Credits: SILENT-KERNEL404, nishant713"
+print_centered "Base by: Kumar_Jy, ArKT, WOA-Project"
+print_centered "Platform: Project-Silicium, Project-Aloha"
+print_line =
+
+verify_device
+print_centered "Verifying required Partitions"
+verify_part
+print_line
+print_centered "Checking battery status"
+if verify_battery; then
+  print_centered "Battery percentage is sufficient: $CURRENT_BATTERY%"
+else
+  abort "Battery is below $REQUIRED_BATTERY%, exiting ..."
+fi
+print_line
+print_centered "Fixing GPT"
+aio_progress 0.5 10
+run_gptfix
+print_line
+print_centered "Backing up boot and modem to /sdcard/backup"
+backup_partitions $PARTITION_BACKUP
+print_line
+print_centered "Checking if Windows is already installed"
+print_line
+if is_windows_installed; then
+  print_centered "Windows is already installed"
+  print_line
+  aio_progress 0.5 0
+  winask=("Option 1: Driver update/install only" "Option 2: Windows re-install (with format)")
+  navigate_menu_timeout "${winask[@]}"
+  case "$selection" in
+    0)
+      if is_partition_rw; then
+        print_line
+        print_centered "Skipping format and copy steps"
+        print_centered "and proceeding to driver installation"
+      else
+        print_exit
+        print_centered "Error: Partition is read-only"
+        nl_print_centered "Boot Windows, restart into Android, and try again"
+        umount "$WIN_PATH" 2>/dev/null
+        exit 1
+      fi
+      ;;
+    1)
+      aio_progress 0.5 0
+      aio_progress 0.9 80
+      print_line
+      print_centered "You chose to reinstall Windows"
+      print_centered "Proceeding with formatting and installation"
+      print_line
+      Windows_Installation
+      ;;
+  esac
+else
+  aio_progress 0.5 0
+  aio_progress 0.9 80
+  print_centered "Windows is not yet installed"
+  print_centered "Proceeding with Windows installation"
+  print_line
+  Windows_Installation
+fi
+
+if ! is_windows_installed; then
+  print_exit
+  print_centered "${SELECTED_EDITION:-Windows} failed to install"
+  print_centered "ESD/WIM file may be corrupted..."
+  nl_print_centered "Reboot to Android and check the ESD/WIM file."
+  umount "$WIN_PATH" 2>/dev/null
+  exit 1
+fi
+
+aio_progress 0.5 0
+aio_progress 0.95 50
+print_line
+print_centered "Extracting installation files"
+package_extract_folder "installer" "$WIN_MOUNT_FOLDER" || { abort "Error extracting installation files"; }
+print_line
+print_centered "Verifying Checksum for Installer"
+(cd "$WIN_MOUNT_FOLDER/installer" && sha256sum -c sha256sum) || { abort "Checksum verification failed; redownload ZIP"; }
+print_centered "Checksum verification success"
+print_line
+
+for var in ESP_PART_NAME ESP_PART_NO DEVICE_NAME WI_VERSION BUILD_DATE SECURE_BOOT MAINTAINER; do
+  eval value=\$$var
+  sed -i "s|^set $var=.*|set $var=$value|" "$PE_INSTALLER"
+done
+
+package_extract_folder "ToolBox" "$WIN_MOUNT_FOLDER" || true
+package_extract_file "woahelper.apk" "/sdcard/woahelper.apk" || true
+
+print_line
+print_centered "Flashing UEFI (Secure Boot OFF) and WinPE"
+SLOT_SUFFIX=$(getprop ro.boot.slot_suffix)
+BOOT_BACKUP="$IMG_BACKUP_FOLDER/boot${SLOT_SUFFIX}.img"
+if [ ! -s "$BOOT_BACKUP" ]; then
+  BOOT_BACKUP="/sdcard/backup/boot${SLOT_SUFFIX}.img"
+fi
+[ -s "$BOOT_BACKUP" ] || abort "Missing boot backup ($BOOT_BACKUP)!"
+
+rm -rf /sdcard/UEFI
+mkdir -p /sdcard/UEFI
+dd if="$WIN_MOUNT_FOLDER/installer/uefi.img" of="/sdcard/UEFI/uefi.img" bs=1M || { abort "Error copying uefi.img to /sdcard/UEFI"; }
+dd if="$BOOT_BACKUP" of="$WIN_MOUNT_FOLDER/boot.img" bs=16M || { abort "Error copying boot.img to Windows"; }
+dd if="$WIN_MOUNT_FOLDER/installer/pe.img" of="$ESP_PATH" bs=16M || { abort "Error flashing WinPE pe.img to ESP"; }
+dd if="$WIN_MOUNT_FOLDER/installer/uefi.img" of="$BASE_PATH/boot${SLOT_SUFFIX}" bs=1M || { abort "Error flashing uefi.img to boot${SLOT_SUFFIX}"; }
+
+sync
+umount "$WIN_PATH" "$ESP_PATH" 2>/dev/null
+sleep 1
+print_line =
+print_centered "Flashing completed! Now reboot to system."
+print_centered "WinPE driver installation starts automatically."
+print_line =
+print_centered "If it fails, do NOT flash it again."
+print_centered "Check github.com/SILENT-KERNEL404"
+print_centered "Thanks to all WOA developers & maintainers!"
+print_line =
+exitask=("Option 1: Reboot device" "Option 2: Exit")
+navigate_menu_timeout "${exitask[@]}"
+case "$selection" in
+  0)
+    print_line
+    print_centered "Your device will reboot now!"
+    print_line
+    sleep 1
+    reboot
+    ;;
+  1)
+    print_line
+    print_centered "WinInstaller completed!"
+    print_line
+    exit
+    ;;
+esac
+exit

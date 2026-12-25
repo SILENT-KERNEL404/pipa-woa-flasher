@@ -1,0 +1,257 @@
+name: Build Full Pipa WinInstaller ZIP
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'wininstaller/**'
+      - '.github/workflows/build-wininstaller.yml'
+  workflow_dispatch:
+    inputs:
+      driver_tag:
+        description: Optional windows_oem_xiaomi_pipa release tag (empty = latest)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-uefi:
+    name: Build pipa UEFI (pipa_k, Secure Boot OFF)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Clone Mu-Silicium and woa-pipa-v2
+        run: |
+          git clone --depth=1 https://github.com/SILENT-KERNEL404/Mu-Silicium.git Mu-Silicium
+          git -C Mu-Silicium submodule update --init --recursive --depth=1 || git -C Mu-Silicium submodule update --init --recursive
+          git clone --depth=1 https://github.com/nishant713/woa-pipa-v2.git woa-pipa-v2
+
+      - name: Generate pipa_k Kona-ID ACPI and verify boot fixes
+        working-directory: Mu-Silicium
+        run: |
+          mkdir -p Silicium-ACPI/Platforms/Xiaomi/pipa_k
+          python3 ../woa-pipa-v2/acpi/make_pipa_k.py \
+            Silicium-ACPI/Platforms/Xiaomi/pipa/DSDT.aml \
+            Silicium-ACPI/Platforms/Xiaomi/pipa_k/DSDT.aml \
+            --ufs-rails --ufs-dep-scm --pkg-fix --qpep-crs \
+            --pipa-qup --pipa-i2c15 --pipa-bklt --pipa-spi4 \
+            --pipa-bt --pipa-wpwr --pipa-bt-own
+          cp ../woa-pipa-v2/acpi/pipa_k/AcpiTables.inf Silicium-ACPI/Platforms/Xiaomi/pipa_k/
+          sed -i 's|pipa/AcpiTables.inf|pipa_k/AcpiTables.inf|g' Platforms/Xiaomi/pipaPkg/pipa.fdf
+          sed -i 's|pipa/AcpiTables.inf|pipa_k/AcpiTables.inf|g' Platforms/Xiaomi/pipaPkg/pipa.dsc
+          grep -n "pipa_k/AcpiTables.inf" Platforms/Xiaomi/pipaPkg/pipa.fdf Platforms/Xiaomi/pipaPkg/pipa.dsc
+          grep -q "RamManagerDxe.inf" Platforms/Xiaomi/pipaPkg/Include/APRIORI.inc || { echo "Missing RamManagerDxe.inf in APRIORI.inc"; exit 1; }
+          grep -q "QTEE" Platforms/Xiaomi/pipaPkg/Library/MemoryMapLib/MemoryMapLib.c || { echo "Missing QTEE in MemoryMapLib.c"; exit 1; }
+          grep -q "CPU Vectors" Platforms/Xiaomi/pipaPkg/Library/MemoryMapLib/MemoryMapLib.c || { echo "Missing CPU Vectors in MemoryMapLib.c"; exit 1; }
+
+      - name: Install build dependencies and build UEFI (ENABLE_SECUREBOOT=0)
+        working-directory: Mu-Silicium
+        run: |
+          sudo apt-get update
+          bash ./setup_env.sh -p apt
+          # Do NOT pass -s / --enable-secureboot -> keeps ENABLE_SECUREBOOT=0 (Secure Boot OFF)
+          python3 build_uefi.py -d pipa -r RELEASE
+          ls -lh Mu-pipa.img
+          sha256sum Mu-pipa.img
+
+      - name: Upload Secure-Boot-OFF UEFI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipa-uefi-nosb
+          path: Mu-Silicium/Mu-pipa.img
+          if-no-files-found: error
+
+  build-wininstaller:
+    name: Assemble and Publish Full WinInstaller ZIP
+    needs: [build-uefi]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install packaging tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y p7zip-full jq curl
+
+      - name: Download built pipa UEFI (Secure Boot OFF)
+        uses: actions/download-artifact@v4
+        with:
+          name: pipa-uefi-nosb
+          path: uefi-artifact
+
+      - name: Assemble WinInstaller tree
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRIVER_TAG_INPUT: ${{ inputs.driver_tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          BUILD_DATE=$(date -u '+%d-%b-%Y')
+          ZIP_NAME="PIPA_WinInstaller_${BUILD_DATE}.zip"
+          echo "BUILD_DATE=$BUILD_DATE" >> "$GITHUB_ENV"
+          echo "ZIP_NAME=$ZIP_NAME" >> "$GITHUB_ENV"
+
+          rm -rf pkg driver-temp nabu-ref
+          mkdir -p pkg/installer/Driver pkg/META-INF/com/bin pkg/META-INF/com/google/android pkg/ToolBox
+
+          # 1. UEFI image (pipa_k, ENABLE_SECUREBOOT=0)
+          cp uefi-artifact/Mu-pipa.img pkg/installer/uefi.img
+          test -s pkg/installer/uefi.img
+
+          # 2. ARM64 WinPE image (same WinPE23H2.img used by Nabu WinInstaller)
+          echo "Downloading WinPE23H2.img..."
+          curl -fSL "https://github.com/WOAFlasher/WinInstaller/releases/download/WinPE/WinPE23H2.img" -o pkg/installer/pe.img
+          PE_SIZE=$(stat -c%s pkg/installer/pe.img)
+          echo "WinPE23H2.img size: ${PE_SIZE} bytes"
+          test "$PE_SIZE" -gt 300000000
+
+          # 3. Latest Xiaomi Pad 6 full Nabu-style driver pack (verified by SHA-256)
+          if [ -n "$DRIVER_TAG_INPUT" ]; then
+            DRIVER_RELEASE_JSON=$(gh api "repos/SILENT-KERNEL404/windows_oem_xiaomi_pipa/releases/tags/${DRIVER_TAG_INPUT}")
+          else
+            DRIVER_RELEASE_JSON=$(gh api "repos/SILENT-KERNEL404/windows_oem_xiaomi_pipa/releases/latest")
+          fi
+          DRIVER_TAG=$(echo "$DRIVER_RELEASE_JSON" | jq -r '.tag_name')
+          DRIVER_URL=$(echo "$DRIVER_RELEASE_JSON" | jq -r '.assets[] | select(.name | endswith("-Desktop.7z")) | .browser_download_url' | head -n 1)
+          DRIVER_SHA_URL=$(echo "$DRIVER_RELEASE_JSON" | jq -r '.assets[] | select(.name | endswith("-Desktop.7z.sha256")) | .browser_download_url' | head -n 1)
+          DRIVER_NAME=$(basename "$DRIVER_URL")
+          test -n "$DRIVER_URL" && [ "$DRIVER_URL" != "null" ]
+          echo "DRIVER_TAG=$DRIVER_TAG" >> "$GITHUB_ENV"
+          echo "DRIVER_NAME=$DRIVER_NAME" >> "$GITHUB_ENV"
+
+          echo "Downloading ${DRIVER_NAME} (${DRIVER_TAG})..."
+          curl -fSL "$DRIVER_URL" -o "$DRIVER_NAME"
+          if [ -n "$DRIVER_SHA_URL" ] && [ "$DRIVER_SHA_URL" != "null" ]; then
+            curl -fSL "$DRIVER_SHA_URL" -o "${DRIVER_NAME}.sha256"
+            sha256sum -c "${DRIVER_NAME}.sha256"
+          fi
+
+          mkdir -p driver-temp
+          7z x "$DRIVER_NAME" -odriver-temp -y >/dev/null
+          for dir in components definitions tools apps Cert; do
+            if [ -d "driver-temp/$dir" ]; then
+              echo "Copying driver dir: $dir"
+              cp -r "driver-temp/$dir" pkg/installer/Driver/
+            else
+              echo "Note: $dir not found at top level of driver pack"
+            fi
+          done
+          # Keep ARM64 DriverUpdater only (matches Nabu WinInstaller for WinPE ARM64)
+          rm -rf pkg/installer/Driver/tools/DriverUpdater/X86 pkg/installer/Driver/tools/DriverUpdater/AMD64
+          test -f pkg/installer/Driver/tools/DriverUpdater/ARM64/DriverUpdater.exe
+          test -f pkg/installer/Driver/definitions/Desktop/ARM64/Internal/pipa.xml
+          test -f pkg/installer/Driver/Cert/pipa_test_cert_ca.reg
+
+          # 4. Recovery static ARM64 binaries & sta.exe from Nabu WinInstaller
+          git clone --depth=1 https://github.com/Kumar-Jy/Windows-in-NABU-Without-PC.git nabu-ref
+          cp nabu-ref/installer/sta.exe pkg/installer/sta.exe
+          for b in 7za gdisk ntfsfix wimlib-imagex; do
+            cp "nabu-ref/META-INF/com/bin/$b" "pkg/META-INF/com/bin/$b"
+            test -s "pkg/META-INF/com/bin/$b"
+          done
+          chmod 0755 pkg/META-INF/com/bin/*
+
+          # 5. PipaWOAHelper.apk from this repository's latest suite release
+          APK_URL=$(gh api "repos/${REPO}/releases" | jq -r '[.[] | .assets[] | select(.name == "PipaWOAHelper.apk") | .browser_download_url][0]')
+          test -n "$APK_URL" && [ "$APK_URL" != "null" ]
+          echo "Downloading PipaWOAHelper.apk..."
+          curl -fSL "$APK_URL" -o pkg/woahelper.apk
+          test -s pkg/woahelper.apk
+
+          # 6. Copy pipa WinInstaller scripts and clean ToolBox README
+          cp wininstaller/installer/install.bat pkg/installer/install.bat
+          cp wininstaller/META-INF/com/google/android/update-binary pkg/META-INF/com/google/android/update-binary
+          cp wininstaller/META-INF/com/google/android/updater-script pkg/META-INF/com/google/android/updater-script
+          chmod 0755 pkg/META-INF/com/google/android/update-binary pkg/META-INF/com/google/android/updater-script
+          cp -r wininstaller/ToolBox/* pkg/ToolBox/
+
+          # Syntax check shell scripts
+          bash -n pkg/META-INF/com/google/android/update-binary
+          bash -n pkg/META-INF/com/google/android/updater-script
+
+          # 7. Generate wininstaller.conf (SECURE_BOOT="FALSE", no | or & chars for sed safety)
+          cat <<EOF > pkg/wininstaller.conf
+          # ================================ Configurations ================================
+          DEVICE_CODE="pipa"
+          WIN_MIN_SIZE=30
+          ESP_MIN_SIZE=346
+          REQUIRED_BATTERY=50
+          WIN_PART_NAME="WINPIPA"
+          ESP_PART_NAME="ESPPIPA"
+          SECURE_BOOT="FALSE"
+          WINDOWS_EDITIONS=(
+            "Windows 11 Pro"
+            "Windows 11 IoT Enterprise LTSC 2024"
+            "Windows 11 Enterprise LTSC 2024"
+            "Windows 11 Enterprise"
+            "Windows 11 Home"
+            "Windows 10 Pro"
+            "Windows 10 Home"
+          )
+          DEVICE_NAME="Xiaomi Pad 6"
+          WI_VERSION="PIPA_WinInstaller_R1"
+          BUILD_DATE="$BUILD_DATE"
+          DRIVER_PACK="$DRIVER_TAG"
+          MAINTAINER="SILENT-KERNEL404, nishant713, Project-Silicium, Project-Aloha, WOA-Project"
+          # ============================== Configurations End ==============================
+          EOF
+
+          # 8. Generate and self-verify installer/sha256sum
+          (
+            cd pkg/installer
+            find . -type f ! -name sha256sum -print0 | sort -z | xargs -0 sha256sum > sha256sum
+            sha256sum -c sha256sum >/dev/null
+          )
+
+          # Cleanup temp downloads before zipping to save disk
+          rm -rf driver-temp nabu-ref "$DRIVER_NAME" "${DRIVER_NAME}.sha256"
+
+          # 9. Pack final ZIP and verify integrity
+          (
+            cd pkg
+            7z a -tzip -mx=5 "../${ZIP_NAME}" installer ToolBox META-INF wininstaller.conf woahelper.apk >/dev/null
+          )
+          7z t "$ZIP_NAME" | tail -n 10
+          sha256sum "$ZIP_NAME" > "${ZIP_NAME}.sha256"
+          ls -lh "$ZIP_NAME" "${ZIP_NAME}.sha256"
+
+      - name: Publish Pipa-WinInstaller Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          NOTES="Full Nabu-style recovery-flashable Windows 11 ARM64 installer ZIP for **Xiaomi Pad 6 (\`pipa\`)** with **Secure Boot OFF**.
+
+          ### Included Components
+          - **\`installer/pe.img\`** — ARM64 WinPE (\`WinPE23H2.img\`, 345 MB)
+          - **\`installer/uefi.img\`** — \`SILENT-KERNEL404/Mu-Silicium\` UEFI with \`pipa_k\` Kona-ID ACPI (**\`ENABLE_SECUREBOOT=0\`**, Secure Boot OFF)
+          - **\`installer/Driver/\`** — Unpacked \`${DRIVER_NAME}\` (\`${DRIVER_TAG}\`) including \`components/\`, \`definitions/\`, \`tools/DriverUpdater/ARM64/\`, \`apps/\`, and \`Cert/\`
+          - **\`installer/install.bat\`** — Automated WinPE installer (\`SECURE_BOOT=FALSE\`, BCD \`testsigning on\` + \`nointegritychecks on\`, \`DriverUpdater.exe\`, DISM \`/ForceUnsigned\`, offline test-cert CA injection, \`OsDefaultRoleSwitchMode=1\`, \`PreventDeviceEncryption=1\`)
+          - **\`META-INF/com/bin/\`** — Static ARM64 recovery tools (\`7za\`, \`gdisk\`, \`ntfsfix\`, \`wimlib-imagex\`) + \`installer/sta.exe\`
+          - **\`woahelper.apk\`** — \`PipaWOAHelper.apk\` (copied to \`/sdcard/woahelper.apk\`)
+          - **\`wininstaller.conf\`** — Dynamic \`ESP_PART_NO\` detection, \`ro.product.device == pipa\` safety guard, \`SECURE_BOOT=\"FALSE\"\`
+
+          > **Note:** Proprietary device firmware blobs (\`nt36532_*.bin\`, \`htbtfw20.tlv\`/\`htnv20.bin\`, \`adsp.*\`, \`aw88230_2113_pipa.bin\`, \`bd_pipa255.elf\`, \`slpi.*\`) are NOT redistributed in this ZIP. See \`ToolBox/README.txt\`."
+
+          if gh release view Pipa-WinInstaller -R "$REPO" >/dev/null 2>&1; then
+            OLD_ASSETS=$(gh release view Pipa-WinInstaller -R "$REPO" --json assets -q '.assets[].name')
+            for a in $OLD_ASSETS; do
+              gh release delete-asset Pipa-WinInstaller "$a" -R "$REPO" --yes || true
+            done
+            gh release upload Pipa-WinInstaller "$ZIP_NAME" "${ZIP_NAME}.sha256" -R "$REPO" --clobber
+            gh release edit Pipa-WinInstaller -R "$REPO" \
+              --title "PIPA WinInstaller Full (${BUILD_DATE})" \
+              --notes "$NOTES"
+          else
+            gh release create Pipa-WinInstaller "$ZIP_NAME" "${ZIP_NAME}.sha256" \
+              -R "$REPO" \
+              --title "PIPA WinInstaller Full (${BUILD_DATE})" \
+              --notes "$NOTES"
+          fi

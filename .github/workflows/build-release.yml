@@ -3,6 +3,12 @@ name: Build and Release Pipa WOA Flasher Suite
 on:
   push:
     branches: [main]
+    paths:
+      - 'pc-flasher/**'
+      - 'recovery-zip/**'
+      - 'android-app/**'
+      - 'web-flasher/**'
+      - '.github/workflows/build-release.yml'
   workflow_dispatch:
     inputs:
       release_tag:

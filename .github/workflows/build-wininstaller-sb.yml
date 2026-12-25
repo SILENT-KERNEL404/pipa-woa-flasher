@@ -154,22 +154,22 @@ jobs:
           name: pipa-sb-uefi-inputs
           path: sb-inputs
 
-      - name: Clone Mu-Silicium and woa-pipa-v2
+      - name: Clone matched Mu-Silicium (277b8ee) and woa-pipa-v2
         run: |
-          git clone --depth=1 https://github.com/SILENT-KERNEL404/Mu-Silicium.git Mu-Silicium
+          # Project-Silicium/Mu-Silicium bumped Mu_Basecore to release/202608 without updating OpensslPkg,
+          # so Secure Boot builds (ENABLE_SECUREBOOT=1) use the last matched pre-2026/08 commit (277b8ee)
+          # with pipaPkg's RamManagerDxe/QTEE/CPU Vectors fixes from SILENT-KERNEL404/Mu-Silicium applied.
+          git clone https://github.com/Project-Silicium/Mu-Silicium.git Mu-Silicium
+          git -C Mu-Silicium checkout 277b8eee70d11504d2e5851857f7d35ba8ae96dd
           git -C Mu-Silicium submodule update --init --recursive --depth=1 || git -C Mu-Silicium submodule update --init --recursive
-          # Silicon/Silicium/OpensslPkg predates the 2026/08 Mu_Basecore bump (missing AuthenticodeVerifyEx/etc.),
-          # so pin the 3 Project Mu submodules + MuPatches to the matched pre-2026/08 commits (277b8ee) while
-          # keeping SILENT-KERNEL404/Mu-Silicium's pipaPkg (RamManagerDxe, QTEE, CPU Vectors) and Silicium-ACPI.
-          git -C Mu-Silicium/Mu_Basecore fetch --depth=1 origin 562c0927ef7bfc65d26d9caf322e569ccb23b6a9 || git -C Mu-Silicium/Mu_Basecore fetch origin
-          git -C Mu-Silicium/Mu_Basecore checkout --force 562c0927ef7bfc65d26d9caf322e569ccb23b6a9
-          git -C Mu-Silicium/Common/Mu fetch --depth=1 origin d491bf02de6974425e247e4b7d33a99b6d66d225 || git -C Mu-Silicium/Common/Mu fetch origin
-          git -C Mu-Silicium/Common/Mu checkout --force d491bf02de6974425e247e4b7d33a99b6d66d225
-          git -C Mu-Silicium/Common/Mu_OEM_Sample fetch --depth=1 origin 15c43745132537ef047d0fac6403ed78e520f3f8 || git -C Mu-Silicium/Common/Mu_OEM_Sample fetch origin
-          git -C Mu-Silicium/Common/Mu_OEM_Sample checkout --force 15c43745132537ef047d0fac6403ed78e520f3f8
-          for p in Auth-Service.patch Boot-Manager.patch Timer.patch Usb-Bus.patch; do
-            curl -fsSL "https://raw.githubusercontent.com/Project-Silicium/Mu-Silicium/277b8eee70d11504d2e5851857f7d35ba8ae96dd/Resources/MuPatches/${p}" -o "Mu-Silicium/Resources/MuPatches/${p}"
-          done
+          # Apply pipa boot fixes (RamManagerDxe in APRIORI, QTEE/TZApps/HYP/CPU Vectors in MemoryMapLib)
+          curl -fsSL "https://raw.githubusercontent.com/SILENT-KERNEL404/Mu-Silicium/main/Platforms/Xiaomi/pipaPkg/Include/APRIORI.inc" \
+            -o Mu-Silicium/Platforms/Xiaomi/pipaPkg/Include/APRIORI.inc
+          curl -fsSL "https://raw.githubusercontent.com/SILENT-KERNEL404/Mu-Silicium/main/Platforms/Xiaomi/pipaPkg/Library/MemoryMapLib/MemoryMapLib.c" \
+            -o Mu-Silicium/Platforms/Xiaomi/pipaPkg/Library/MemoryMapLib/MemoryMapLib.c
+          # Use the verified Silicium-ACPI commit from SILENT-KERNEL404/Mu-Silicium
+          git -C Mu-Silicium/Silicium-ACPI fetch --depth=1 origin 86d89f324e493588086a89abd5789c89f99d7eb8 || git -C Mu-Silicium/Silicium-ACPI fetch origin
+          git -C Mu-Silicium/Silicium-ACPI checkout --force 86d89f324e493588086a89abd5789c89f99d7eb8
           git clone --depth=1 https://github.com/nishant713/woa-pipa-v2.git woa-pipa-v2
 
       - name: Embed custom PipaSB SecureBoot-Keys.inc, SiPolicy.p7b & pipa_k ACPI
